@@ -5,22 +5,74 @@ over USB serial to the control board (instead of Wi-Fi to the Mac), and it carri
 the control board has no room for: air temperature, humidity and pressure (BME280), battery
 and motor temperatures (DS18B20 probes) and an IR receiver for the charging dock's beacons.
 
-Our board: 2 GB RAM, 4 cores (H618), the vendor image "Orange Pi 1.0.4 Noble" (Ubuntu 24.04,
-kernel 6.1.31-sun50iw9), hostname `roverbot`. Set up on the desk 2026-11-16 before moving it
-onto the rover.
+Our board: 1 GB RAM (981 MB usable), 4 cores (H618), the vendor image "Orange Pi 1.0.4 Noble"
+(Ubuntu 24.04, kernel 6.1.31-sun50iw9). The first board (hostname `roverbot`, user `orangepi`) was
+set up 2026-11-16 and died 2026-11-17, the morning after it was mounted on the bare metal chassis
+(build log, Session 9). Its replacement (2026-12-18) is hostname `roverpi`, user `matt`, reached
+over Tailscale (`ssh matt@roverpi`); it was rebuilt from this repo with the steps in
+[Rebuilding the Pi](#rebuilding-the-pi).
 
 ## Access
 
 SSH with a key; password logins are off:
 
 ```bash
-ssh-copy-id -i ~/.ssh/<key>.pub orangepi@roverbot.local      # once, while passwords still work
+ssh-copy-id -i ~/.ssh/<key>.pub <user>@<host>                  # once, while passwords still work
 echo 'PasswordAuthentication no' | sudo tee /etc/ssh/sshd_config.d/10-keys-only.conf
-sudo systemctl restart ssh                                     # test a new login before closing this one
+sudo sshd -t && sudo systemctl reload ssh                      # test a new login before closing this one
 ```
 
-During setup we gave the `orangepi` user passwordless sudo (`/etc/sudoers.d/90-orangepi-nopasswd`,
-written with `visudo -c` checking it). Remove that file once the board is set up.
+For setup and testing the user has passwordless sudo (`/etc/sudoers.d/90-setup-nopasswd` on
+`roverpi`, written with `visudo -c` checking it). It is kept for now because testing needs it;
+remove it when the rover is finished.
+
+## Rebuilding the Pi
+
+Everything except the robot model is in this repo, so a fresh card takes about an hour, most of
+it the ROS install and the agent build. In order:
+
+1. Flash the vendor image; on the board's own keyboard: join Wi-Fi (`sudo nmtui`), set the hostname
+   (`sudo hostnamectl set-hostname roverpi`), install Tailscale if wanted, then `ssh-copy-id` from
+   the Mac and the temporary passwordless sudo above.
+2. Groups for the serial port and sensors: `sudo usermod -aG dialout,i2c,plugdev,video $USER`.
+3. [Serial console off the header](#serial-console-off-the-header-unclean-reboots).
+4. Wi-Fi power saving off (see below).
+5. [ROS 2 Jazzy and the micro-ROS agent](#ros-2-jazzy-and-the-micro-ros-agent), plus
+   `ros-jazzy-foxglove-bridge ros-jazzy-robot-state-publisher ros-jazzy-xacro esptool`.
+6. Copy `onboard/`, `config/`, `maps/` and `tools/` from the Mac:
+   `rsync -a --exclude __pycache__ onboard config maps tools <user>@<host>:lidarbot/`.
+7. The robot model, built on the Pi from Yahboom's package (copied from `vendor/yahboom`, which isn't
+   in git): see [The rover's ROS stack on the Pi](#the-rovers-ros-stack-on-the-pi).
+8. [Sensor overlays](#sensors-and-header-pins), then reboot.
+9. `cd ~/lidarbot && onboard/install.sh`: installs `rover-stack`, `battery-watch`, the halt-only
+   sudoers rule and `/etc/default` settings for the user running it (the files in `onboard/` say
+   `orangepi`; the script substitutes the real user). Start both, check the topic rates, then
+   `sudo systemctl enable rover-stack battery-watch`.
+
+Checked on `roverpi` (2026-12-18): `/imu` 50.1 Hz, `/odom_raw` 25 Hz, `/scan` 6.1 Hz, `/odom`
+20 Hz, `/power`, `/battery_guard` and `/rail_voltage` 4.9 Hz, the same as the first board; with the
+whole stack running, 335-375 MB available and under 75 MB of swap.
+
+### Wi-Fi power saving off
+
+With power saving on (the image's default) the first test on `roverpi` went silent on the network
+a few minutes after the stack started, while the board kept running (green LED flashing): no SSH,
+no ping, Tailscale offline. The first board's unexplained drops looked the same.
+
+```bash
+printf '[connection]\nwifi.powersave = 2\n' | sudo tee /etc/NetworkManager/conf.d/zz-wifi-powersave-off.conf
+sudo iw dev wlan0 set power_save off      # now; the file covers every boot
+sudo NetworkManager --print-config | grep wifi.powersave    # must say 2
+```
+
+The `zz-` matters: NetworkManager reads `conf.d` alphabetically and later files win, and the image
+ships `default-wifi-powersave-on.conf` (`wifi.powersave = 3`), which sorts after a `99-` file. Check
+`iw dev wlan0 get power_save` after a reboot. Don't restart NetworkManager over SSH to apply it: the
+connection drops, and once that was followed by a "rover board silent" halt (not reproduced).
+
+`ros2 topic hz` starts a Python process (about 70 MB) per topic, too much next to the stack on this
+board: measure several topics from one node instead (one `rclpy` node with a subscription per
+topic). Give discovery a few seconds: topics from the rover board can take longer than 3 s to appear.
 
 ## Serial console off the header (unclean reboots)
 
@@ -151,11 +203,8 @@ isn't cut mid-write when the pack or the Pi's backup battery runs out. A charger
 pack back above the threshold cancels it. Silence on the port never triggers a halt.
 
 ```bash
-scp onboard/battery_watch.py onboard/battery-watch.service orangepi@roverbot.local:~/
-ssh orangepi@roverbot.local
-sudo install -m 755 battery_watch.py /usr/local/bin/
-sudo install -m 644 battery-watch.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now battery-watch
+cd ~/lidarbot && onboard/install.sh     # with the rest of the services, for the current user
+sudo systemctl enable --now battery-watch
 journalctl -u battery-watch -f          # state changes, plus a summary every 5 minutes
 ```
 
@@ -222,12 +271,17 @@ the Foxglove app, connected to `ws://roverbot.local:8765`.
 | `onboard/ptz_joint_states.py` | `/ptz_angle` to `/joint_states` (pan/tilt), replacing Yahboom's `base_driver` and `joint_state_publisher` |
 
 The robot model comes from Yahboom's `robot_description` (Business Source License, so it isn't
-in this repo). Generate it in the Mac container and copy it to the Pi:
+in this repo). Build it on the Pi from the copy in `vendor/yahboom` (no Docker needed):
 
 ```bash
-docker exec lidarbot bash -lc 'source /root/microros_ws/install/setup.bash; xacro $(ros2 pkg prefix robot_description)/share/robot_description/urdf/microros_v2.urdf.xacro camera_type:=$CAR_TYPE' > robot.urdf
-scp robot.urdf orangepi@roverbot.local:lidarbot/private/robot.urdf
+rsync -a vendor/yahboom/src/robot_description <user>@<host>:lidarbot/private/desc_ws/src/   # on the Mac
+cd ~/lidarbot/private/desc_ws && source /opt/ros/jazzy/setup.bash && colcon build              # on the Pi
+source install/setup.bash
+xacro $(ros2 pkg prefix robot_description)/share/robot_description/urdf/microros_v2.urdf.xacro camera_type:=ptz > ~/lidarbot/private/robot.urdf
 ```
+
+(The first board's model came from the Mac container instead: the same `xacro` call inside
+`docker exec lidarbot`.)
 
 Copy `onboard/`, `config/`, `maps/` and the tools the launch file uses (`odom_calibrator.py`,
 `battery_monitor.py`, `power_meter.py`) to `~/lidarbot` on the Pi, install
