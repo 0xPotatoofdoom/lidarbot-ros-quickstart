@@ -9,9 +9,16 @@
 //               /battery        std_msgs/Float32           5 Hz  pack volts
 //               /power          sensor_msgs/BatteryState   5 Hz  INA228: voltage, current, temperature
 //               /power_used_wh  std_msgs/Float32           5 Hz  energy drawn from the pack since boot
+//               /joy            sensor_msgs/Joy           25 Hz  the gamepad, while its receiver is plugged in:
+//                               axes [lx, ly, rx, ry, l2, r2, dpad x, dpad y] (x right +, y up +, triggers 0..1),
+//                               buttons in gamepad.h order (cross, circle, -, square, triangle, -, L1, R1, ...)
 //   subscribes  /cmd_vel        geometry_msgs/Twist              stops after 0.5 s without a command
 //               /cmd_ptz_angle  geometry_msgs/Vector3            pan -90..90, tilt -90..20 degrees
 //               /beep           std_msgs/UInt16                  milliseconds
+// Gamepad (receiver in the board's USB-A port; works without ROS): hold L1 and drive with the left
+// stick (up/down: forward/back, left/right: turn), L1+R1 for full speed. While L1 is held /cmd_vel
+// is ignored; let go and the wheels stop until the next /cmd_vel. The right stick aims the camera
+// (any time, no L1 needed; it stays where you leave it), Select centres it, Start beeps.
 // OLED: volts and amps on top, connection state below. LEDs: blue blinks while looking for the
 // agent, green while connected. One beep when the agent connects. Keep the robot still for the
 // first 2 s after power-on (gyro bias).
@@ -22,6 +29,7 @@
 #include "board.h"
 #include "drive.h"
 #include "driver/gpio.h"
+#include "esp_rom_sys.h"
 #include "driver/i2c_master.h"
 #include "driver/ledc.h"
 #include "driver/uart.h"
@@ -50,8 +58,10 @@
 #include "battery_guard.h"
 #include "commands.h"
 #include "esp_system.h"
+#include "gamepad.h"
 #include "transport.h"
 #include <sensor_msgs/msg/imu.h>
+#include <sensor_msgs/msg/joy.h>
 #include <sensor_msgs/msg/laser_scan.h>
 #include <std_msgs/msg/float32.h>
 #include <std_msgs/msg/u_int16.h>
@@ -66,8 +76,27 @@ static const char *TAG = "base";
 #define PTZ_DIV 5              // /ptz_angle every 5th loop (10 Hz)
 #define POWER_PERIOD_MS 200    // 5 Hz
 #define RESYNC_PERIOD_US (60LL * 1000000)
+// Session check: the agent answers pings even when it no longer knows this client (agent restarted,
+// or it dropped the session), so a ping alone left the board showing "ROS OK" with nothing reaching
+// ROS until a reset (the "board silent, still on USB" drops, 2026-12-20..22). /battery_guard (1 byte,
+// 5 Hz) is published reliably and waits up to GUARD_CONFIRM_MS for the agent's acknowledgement, which
+// only comes inside a live session: GUARD_FAILS unconfirmed in a row (2 s) and the board sets its
+// session up again. (A time sync every second did the same job but now and then left the clock
+// garbled, /imu stamps 17 years off, and the agent crashed once; the sync is back to every 60 s.)
+#define GUARD_CONFIRM_MS 100
+#define GUARD_FAILS 10
 #define SCAN_TIMEOUT_MS 200    // don't let a reliable /scan publish stall the loop
 #define TILT_MAX 20.0          // Yahboom's limit for S2
+#define TILT_LEVEL -40.0       // camera level (measured 2026-11-12)
+#define JOY_DIV 2              // /joy every 2nd loop (25 Hz)
+#define WHEEL_STILL_MPS 0.01   // both wheels under this: parked, for the gyro bias (one count per 10 ms is 0.016)
+// Gamepad driving (L1 held). Full speed (L1 + R1) is MAX_WHEEL_SPEED; turning is scaled with it.
+#define PAD_V 0.25             // m/s
+#define PAD_W 2.0              // rad/s
+#define PAD_V_FAST 0.6
+#define PAD_W_FAST 3.5
+#define PAD_DEADZONE 0.10      // stick travel that counts as centred
+#define PAD_PTZ_DEG_S 90.0     // camera speed with the right stick fully over
 
 // ---------- shared sensor state (written by the sensor task, read by the ROS task) ----------
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -80,8 +109,11 @@ static bool s_has_ina;
 static volatile bool s_ros_up;
 static transport_kind_t s_transport;   // decided once in app_main
 static uint32_t s_pub_fail;   // failed publishes, logged with the status
+static int s_guard_unconfirmed;     // /battery_guard publishes in a row the agent didn't acknowledge
+static uint32_t s_session_resets;   // sessions set up again after the agent stopped knowing this one
 static volatile batt_state_t s_batt_state = BATT_NO_PACK;   // for the OLED and log
-static double s_pan = 0, s_tilt = -40;      // -40 = camera level (measured 2026-11-12)
+static double s_pan = 0, s_tilt = TILT_LEVEL;
+static volatile bool s_pad_driving;
 
 // ---------- outputs ----------
 static void out_low(int pin) {
@@ -244,6 +276,28 @@ static void console_start(void) {
     xTaskCreatePinnedToCore(console_task, "console", 3072, NULL, 1, NULL, 1);
 }
 
+// I2C bus recovery: if a device holds SDA low (the ESP32 was reset in the middle of a read), clock
+// SCL until it lets go, then send a STOP. Runs before the bus driver takes the pins.
+static void i2c_unstick(int sda, int scl) {
+    gpio_config_t c = {.pin_bit_mask = (1ULL << sda) | (1ULL << scl), .mode = GPIO_MODE_INPUT_OUTPUT_OD,
+                       .pull_up_en = GPIO_PULLUP_ENABLE};
+    gpio_config(&c);
+    gpio_set_level(sda, 1);
+    gpio_set_level(scl, 1);
+    esp_rom_delay_us(10);
+    int pulses = 0;
+    for (; pulses < 16 && !gpio_get_level(sda); pulses++) {
+        gpio_set_level(scl, 0); esp_rom_delay_us(10);
+        gpio_set_level(scl, 1); esp_rom_delay_us(10);
+    }
+    gpio_set_level(sda, 0); esp_rom_delay_us(10);       // STOP: SDA rises while SCL is high
+    gpio_set_level(scl, 1); esp_rom_delay_us(10);
+    gpio_set_level(sda, 1); esp_rom_delay_us(10);
+    if (pulses) ESP_LOGW(TAG, "i2c on %d/%d: SDA was held low, freed after %d clocks", sda, scl, pulses);
+    gpio_reset_pin(sda);
+    gpio_reset_pin(scl);
+}
+
 static void sensor_task(void *arg) {
     bool imu = (bool)(intptr_t)arg;
     TickType_t last = xTaskGetTickCount();
@@ -253,11 +307,18 @@ static void sensor_task(void *arg) {
     rail_t rail;
     rail_init(&rail);
     bool loads_stopped = false;
+    double logged_bias_z = 0.0;                // logs the start-up bias too if it's over 0.25 deg/s
     for (;;) {
         int64_t now = esp_timer_get_time();
         if (imu) {
             imu_state_t st;
-            bool ok = qmi8658_update((now - prev) / 1e6, &st);
+            drive_state_t dr = drive_state();
+            bool still = fabs(dr.wheel_l) < WHEEL_STILL_MPS && fabs(dr.wheel_r) < WHEEL_STILL_MPS;
+            bool ok = qmi8658_update((now - prev) / 1e6, still, &st);
+            if (ok && fabs(st.bias_z - logged_bias_z) > 0.25 * M_PI / 180.0) {
+                ESP_LOGI(TAG, "gyro z bias now %.2f deg/s (re-learned while parked)", st.bias_z * 180 / M_PI);
+                logged_bias_z = st.bias_z;
+            }
             taskENTER_CRITICAL(&s_lock);
             if (ok) { s_imu = st; s_imu_fresh = true; }
             s_imu_ok = ok;
@@ -304,6 +365,7 @@ static void status_task(void *arg) {
         if (!s_rail_on) snprintf(bottom, sizeof bottom, "SWITCH OFF");
         else if (s_batt_state == BATT_CRITICAL) snprintf(bottom, sizeof bottom, "BATT CRITICAL");
         else if (s_batt_state == BATT_LOW) snprintf(bottom, sizeof bottom, "BATT LOW");
+        else if (s_pad_driving) snprintf(bottom, sizeof bottom, "GAMEPAD DRIVE");
         else if (s_ros_up) snprintf(bottom, sizeof bottom, "ROS OK %.1fW", pok ? p.power_w : 0.0);
         else if (s_transport == TRANSPORT_SERIAL) snprintf(bottom, sizeof bottom, "AGENT USB...");
         else if (net_wifi_up()) snprintf(bottom, sizeof bottom, "AGENT WIFI...");
@@ -311,9 +373,11 @@ static void status_task(void *arg) {
         oled_lines(top, bottom);
         if (i % 20 == 0) {
             drive_state_t d = drive_state();
-            ESP_LOGI(TAG, "%s | %s | wifi %d dBm | ros %s, %lu failed publishes | wheels %.2f %.2f m/s | "
-                     "lidar %.1f Hz, %lu scans, %lu/%lu bad packets",
+            gamepad_t g = gamepad_get();
+            ESP_LOGI(TAG, "%s | %s | wifi %d dBm | ros %s, %lu failed publishes, %lu session resets | gamepad %s, %lu reports | "
+                     "wheels %.2f %.2f m/s | lidar %.1f Hz, %lu scans, %lu/%lu bad packets",
                      top, bottom, net_wifi_rssi(), s_ros_up ? "up" : "down", (unsigned long)s_pub_fail,
+                     (unsigned long)s_session_resets, g.present ? "on" : "none", (unsigned long)g.reports,
                      d.wheel_l, d.wheel_r, s_scan_status.scan_hz, (unsigned long)s_scans,
                      (unsigned long)s_scan_status.bad_packets,
                      (unsigned long)(s_scan_status.good_packets + s_scan_status.bad_packets));
@@ -321,6 +385,55 @@ static void status_task(void *arg) {
         gpio_set_level(PIN_LED_GREEN, s_ros_up);
         gpio_set_level(PIN_LED_BLUE, !s_ros_up && (i & 1));
         vTaskDelay(pdMS_TO_TICKS(500));
+    }
+}
+
+// ---------- gamepad task: 50 Hz, independent of ROS ----------
+static float pad_shape(float a) {   // deadzone, then 0..1 again
+    if (fabsf(a) < PAD_DEADZONE) return 0;
+    return copysignf((fabsf(a) - PAD_DEADZONE) / (1 - PAD_DEADZONE), a);
+}
+
+static void ptz_set(double pan, double tilt) {
+    s_pan = fmax(-90.0, fmin(90.0, pan));
+    s_tilt = fmax(-90.0, fmin(TILT_MAX, tilt));
+    servo_set(4, s_pan);
+    servo_set(5, s_tilt);
+}
+
+static void gamepad_task(void *arg) {
+    bool driving = false, was_present = false;
+    uint16_t prev = 0;
+    TickType_t wake = xTaskGetTickCount();
+    for (;;) {
+        gamepad_t g = gamepad_get();
+        if (g.present != was_present) {
+            ESP_LOGI(TAG, "gamepad %s", g.present ? "present" : "gone");
+            if (g.present) beep(40);
+            was_present = g.present;
+        }
+        // Deadman: only while L1 is held. Released, lost or unplugged: stop, back to /cmd_vel.
+        if (g.present && (g.buttons & GP_L1)) {
+            bool fast = g.buttons & GP_R1;
+            drive_manual(pad_shape(g.ly) * (fast ? PAD_V_FAST : PAD_V),
+                         -pad_shape(g.lx) * (fast ? PAD_W_FAST : PAD_W));   // stick right = turn right
+            driving = true;
+        } else if (driving) {
+            drive_manual_end();
+            driving = false;
+        }
+        s_pad_driving = driving;
+        if (g.present && s_rail_on) {
+            // Right stick: speed, not position, so the camera holds its aim when let go.
+            double step = PAD_PTZ_DEG_S * 0.02, pan = s_pan, tilt = s_tilt;
+            pan -= pad_shape(g.rx) * step;                       // pan negative turns right
+            tilt += pad_shape(g.ry) * step;
+            if ((g.buttons & GP_SELECT) && !(prev & GP_SELECT)) { pan = 0; tilt = TILT_LEVEL; }
+            if (pan != s_pan || tilt != s_tilt) ptz_set(pan, tilt);
+        }
+        if ((g.buttons & GP_START) && !(prev & GP_START)) beep(150);
+        prev = g.buttons;
+        vTaskDelayUntil(&wake, pdMS_TO_TICKS(20));
     }
 }
 
@@ -335,7 +448,11 @@ static rclc_support_t s_support;
 static rcl_node_t s_node;
 static rclc_executor_t s_exec;
 static rcl_publisher_t s_pub_imu, s_pub_battery, s_pub_power, s_pub_used, s_pub_odom, s_pub_scan, s_pub_ptz, s_pub_guard,
-    s_pub_rail;
+    s_pub_rail, s_pub_joy;
+static sensor_msgs__msg__Joy s_joy_msg;
+static float s_joy_axes[8];
+static int32_t s_joy_buttons[GP_BUTTONS];
+static char s_joy_frame[] = "gamepad";
 static rcl_subscription_t s_sub_cmd, s_sub_ptz, s_sub_beep, s_sub_sim;
 static sensor_msgs__msg__Imu s_imu_msg;
 static sensor_msgs__msg__BatteryState s_power_msg;
@@ -365,10 +482,7 @@ static void on_cmd_vel(const void *m) {
 static void on_ptz(const void *m) {
     const geometry_msgs__msg__Vector3 *v = m;
     if (!s_rail_on) return;   // switched off: servo current would come through the Pi's USB port
-    s_pan = fmax(-90.0, fmin(90.0, v->x));
-    s_tilt = fmax(-90.0, fmin(TILT_MAX, v->y));
-    servo_set(4, s_pan);
-    servo_set(5, s_tilt);
+    ptz_set(v->x, v->y);
 }
 
 static void on_beep(const void *m) { beep(((const std_msgs__msg__UInt16 *)m)->data); }
@@ -385,7 +499,7 @@ static bool ros_create(void) {
     memset(&s_support, 0, sizeof s_support);
     s_node = rcl_get_zero_initialized_node();
     rcl_publisher_t *pubs[] = {&s_pub_imu, &s_pub_battery, &s_pub_power, &s_pub_used, &s_pub_odom, &s_pub_scan, &s_pub_ptz,
-                              &s_pub_guard, &s_pub_rail};
+                              &s_pub_guard, &s_pub_rail, &s_pub_joy};
     for (size_t i = 0; i < sizeof pubs / sizeof pubs[0]; i++) *pubs[i] = rcl_get_zero_initialized_publisher();
     s_sub_cmd = rcl_get_zero_initialized_subscription();
     s_sub_ptz = rcl_get_zero_initialized_subscription();
@@ -411,9 +525,12 @@ static bool ros_create(void) {
     CHECK(rclc_publisher_init_best_effort(&s_pub_power, &s_node, ROSIDL_GET_MSG_TYPE_SUPPORT(sensor_msgs, msg, BatteryState), "power"));
     CHECK(rclc_publisher_init_best_effort(&s_pub_used, &s_node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Float32), "power_used_wh"));
     // Battery guard state (batt_state_t: 0 no pack, 1 OK, 2 LOW, 3 CRITICAL), with /power.
-    CHECK(rclc_publisher_init_best_effort(&s_pub_guard, &s_node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, UInt8), "battery_guard"));
+    CHECK(rclc_publisher_init_default(&s_pub_guard, &s_node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, UInt8), "battery_guard"));
+    if (rmw_uros_set_publisher_session_timeout(rcl_publisher_get_rmw_handle(&s_pub_guard), GUARD_CONFIRM_MS) != RMW_RET_OK)
+        ESP_LOGW(TAG, "could not set the /battery_guard confirm timeout");   // reliable: the session check
     // The switched rail (board battery sense): about pack volts with the main switch on, low when off.
     CHECK(rclc_publisher_init_best_effort(&s_pub_rail, &s_node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Float32), "rail_voltage"));
+    CHECK(rclc_publisher_init_best_effort(&s_pub_joy, &s_node, ROSIDL_GET_MSG_TYPE_SUPPORT(sensor_msgs, msg, Joy), "joy"));
     // Best-effort subscriptions match both reliable and best-effort publishers.
     CHECK(rclc_subscription_init_best_effort(&s_sub_cmd, &s_node, ROSIDL_GET_MSG_TYPE_SUPPORT(geometry_msgs, msg, Twist), "cmd_vel"));
     CHECK(rclc_subscription_init_best_effort(&s_sub_ptz, &s_node, ROSIDL_GET_MSG_TYPE_SUPPORT(geometry_msgs, msg, Vector3), "cmd_ptz_angle"));
@@ -439,7 +556,7 @@ static void ros_destroy(void) {
     DISCARD(rcl_subscription_fini(&s_sub_beep, &s_node));
     DISCARD(rcl_subscription_fini(&s_sub_sim, &s_node));
     rcl_publisher_t *pubs[] = {&s_pub_imu, &s_pub_battery, &s_pub_power, &s_pub_used, &s_pub_odom, &s_pub_scan, &s_pub_ptz,
-                              &s_pub_guard, &s_pub_rail};
+                              &s_pub_guard, &s_pub_rail, &s_pub_joy};
     for (size_t i = 0; i < sizeof pubs / sizeof pubs[0]; i++) DISCARD(rcl_publisher_fini(pubs[i], &s_node));
     DISCARD(rcl_node_fini(&s_node));
     DISCARD(rclc_support_fini(&s_support));
@@ -477,6 +594,13 @@ static void msgs_init(void) {
     s_scan_msg.range_max = SCAN_RANGE_MAX;
     s_scan_msg.ranges.data = s_ranges;
     s_scan_msg.ranges.size = s_scan_msg.ranges.capacity = SCAN_POINTS;
+
+    memset(&s_joy_msg, 0, sizeof s_joy_msg);
+    STR(s_joy_msg.header.frame_id, s_joy_frame);
+    s_joy_msg.axes.data = s_joy_axes;
+    s_joy_msg.axes.size = s_joy_msg.axes.capacity = 8;
+    s_joy_msg.buttons.data = s_joy_buttons;
+    s_joy_msg.buttons.size = s_joy_msg.buttons.capacity = GP_BUTTONS;
 
     memset(&s_power_msg, 0, sizeof s_power_msg);
     STR(s_power_msg.location, s_location);
@@ -528,6 +652,17 @@ static void publish_scan(void) {
     if (rcl_publish(&s_pub_scan, &s_scan_msg, NULL) != RCL_RET_OK) s_pub_fail++;
 }
 
+static void publish_joy(void) {
+    gamepad_t g = gamepad_get();
+    if (!g.present) return;
+    static const float hx[8] = {0, 1, 1, 1, 0, -1, -1, -1}, hy[8] = {1, 1, 0, -1, -1, -1, 0, 1};
+    float a[8] = {g.lx, g.ly, g.rx, g.ry, g.l2, g.r2, g.hat >= 0 ? hx[g.hat] : 0, g.hat >= 0 ? hy[g.hat] : 0};
+    memcpy(s_joy_axes, a, sizeof a);
+    for (int i = 0; i < GP_BUTTONS; i++) s_joy_buttons[i] = (g.buttons >> i) & 1;
+    stamp(&s_joy_msg.header.stamp);
+    if (rcl_publish(&s_pub_joy, &s_joy_msg, NULL) != RCL_RET_OK) s_pub_fail++;
+}
+
 static void publish_power(void) {
     ina228_reading_t p;
     bool pok;
@@ -538,7 +673,8 @@ static void publish_power(void) {
     s_f32.data = pok ? p.bus_v : adc;
     if (rcl_publish(&s_pub_battery, &s_f32, NULL) != RCL_RET_OK) s_pub_fail++;
     s_guard_msg.data = (uint8_t)s_batt_state;
-    if (rcl_publish(&s_pub_guard, &s_guard_msg, NULL) != RCL_RET_OK) s_pub_fail++;
+    if (rcl_publish(&s_pub_guard, &s_guard_msg, NULL) != RCL_RET_OK) { s_pub_fail++; s_guard_unconfirmed++; }
+    else s_guard_unconfirmed = 0;
     s_f32.data = adc;
     if (rcl_publish(&s_pub_rail, &s_f32, NULL) != RCL_RET_OK) s_pub_fail++;
     if (!pok) return;
@@ -574,6 +710,7 @@ static void ros_task(void *arg) {
             if (link && rmw_uros_ping_agent_options(200, 1, rmw_opts) == RMW_RET_OK) {
                 if (ros_create()) {
                     s_ros_up = true;
+                    s_guard_unconfirmed = 0;
                     next_ping = now + 1000000;
                     next_sync = now + RESYNC_PERIOD_US;
                     ESP_LOGI(TAG, "connected to the agent (%s)", transport_name(s_transport));
@@ -588,8 +725,11 @@ static void ros_task(void *arg) {
         }
         if (now >= next_ping) {
             next_ping = now + 1000000;
-            if (rmw_uros_ping_agent(100, 3) != RMW_RET_OK) {
-                ESP_LOGW(TAG, "agent lost");
+            if (rmw_uros_ping_agent(100, 3) != RMW_RET_OK || s_guard_unconfirmed >= GUARD_FAILS) {
+                ESP_LOGW(TAG, "%s: reconnecting", s_guard_unconfirmed >= GUARD_FAILS
+                         ? "session lost (agent answers pings, acknowledges nothing)" : "agent lost");
+                if (s_guard_unconfirmed >= GUARD_FAILS) s_session_resets++;
+                s_guard_unconfirmed = 0;
                 s_ros_up = false;
                 ros_destroy();
                 continue;
@@ -602,6 +742,7 @@ static void ros_task(void *arg) {
         DISCARD(rclc_executor_spin_some(&s_exec, 0));
         publish_imu();
         if (tick % ODOM_DIV == 0) publish_odom();
+        if (tick % JOY_DIV == 1) publish_joy();
         if (tick % PTZ_DIV == 0) {
             s_ptz_msg.x = s_pan;
             s_ptz_msg.y = s_tilt;
@@ -650,6 +791,7 @@ void app_main(void) {
     net_wifi_start();
     s_transport = choose_transport();
 
+    i2c_unstick(PIN_IMU_SDA, PIN_IMU_SCL);     // a reset mid-read can leave the IMU holding SDA low
     i2c_master_bus_handle_t imu_bus, aux_bus;
     i2c_master_bus_config_t bc = {.i2c_port = I2C_NUM_0, .sda_io_num = PIN_IMU_SDA, .scl_io_num = PIN_IMU_SCL,
                                   .clk_source = I2C_CLK_SRC_DEFAULT, .glitch_ignore_cnt = 7,
@@ -674,6 +816,8 @@ void app_main(void) {
 
     drive_start();
     lidar_start();
+    gamepad_start();
+    xTaskCreatePinnedToCore(gamepad_task, "pad", 4096, NULL, 5, NULL, 1);
     xTaskCreatePinnedToCore(sensor_task, "sensors", 4096, (void *)(intptr_t)imu, 6, NULL, 1);
     xTaskCreatePinnedToCore(status_task, "status", 4096, NULL, 2, NULL, 1);
     if (s_transport == TRANSPORT_SERIAL) {

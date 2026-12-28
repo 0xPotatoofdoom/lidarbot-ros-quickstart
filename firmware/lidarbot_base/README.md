@@ -19,7 +19,7 @@ the calibration we measured with Yahboom's firmware (docs/07).
 
 | Topic | Type | Rate | Notes |
 |---|---|---|---|
-| `/imu` | `sensor_msgs/Imu` | 50 Hz | Robot frame (x forward, y left, z up), frame `imu_frame`. Orientation from a complementary filter: roll and pitch from gravity, yaw from the gyro. |
+| `/imu` | `sensor_msgs/Imu` | 50 Hz | Robot frame (x forward, y left, z up), frame `imu_frame`. Orientation from a complementary filter: roll and pitch from gravity, yaw from the gyro. Gyro bias measured in the first 2 s after power-on, then re-learned whenever the wheels have been still for 1 s (yaw holds while parked; `main/gyro_zupt.c`, host test `test/test_gyro_zupt.c`). |
 | `/battery` | `std_msgs/Float32` | 5 Hz | Pack volts, same topic as Yahboom's firmware, so `tools/battery_monitor.py` keeps working |
 | `/power` | `sensor_msgs/BatteryState` | 5 Hz | INA228: voltage, current (negative while discharging, the ROS convention), the INA228's temperature |
 | `/power_used_wh` | `std_msgs/Float32` | 5 Hz | Energy drawn from the pack since boot, from the INA228's own accumulator |
@@ -73,6 +73,30 @@ Checked on the stand (2026-11-16, wheels in the air):
 
 Odometry on the floor and Nav2 are not checked yet: Yahboom's firmware stays the reference for
 driving until they match docs/07.
+
+## Gamepad
+
+The kit's 2.4 GHz "PS2" gamepad receiver plugs into the board's USB-A port (the ESP32-S3's USB
+host, GPIO 19/20) and the firmware reads it directly, so it works with or without ROS. It's a HID
+gamepad (USB 0079:181c, "Controller") sending a 9-byte report about 100 times a second;
+`firmware/usb_probe` prints any USB device's descriptors and reports, which is how it was mapped.
+
+| Control | Action |
+|---|---|
+| **L1 held** | drive (deadman): `/cmd_vel` is ignored and the OLED shows `GAMEPAD DRIVE` |
+| left stick | up/down forward/back (0.25 m/s), left/right turn (2 rad/s) |
+| L1 + R1 | full speed (0.6 m/s, 3.5 rad/s) |
+| right stick | aims the camera at up to 90 deg/s, any time; it stays where it's left |
+| Select | centres the camera (pan 0, tilt -40) |
+| Start | beep |
+
+Letting go of L1 stops the wheels and hands back to `/cmd_vel`: a command from before doesn't
+resume, the next one does. A switched-off or out-of-range gamepad reports everything neutral, and an
+unplugged receiver stops reporting (gone after 200 ms, wheels stop after 150 ms), so losing it
+always stops. The battery guard and the main switch still stop the motors whatever the gamepad
+says. `/joy` (`sensor_msgs/Joy`, 25 Hz while the receiver is in) carries the gamepad to ROS: axes
+`[lx, ly, rx, ry, l2, r2, dpad x, dpad y]` with x right and y up positive, buttons in the report's
+order (`gamepad.h`).
 
 ## micro-ROS link: UDP or the USB cable
 
@@ -131,3 +155,12 @@ From the `YAHBOOM` namespace in nvs (seen on our board; `tools/config_robot.py` 
 `CFG_AGENT_IP` (4 bytes), `CFG_AGENT_PORT`, `CFG_DOMAIN_ID`, and `CFG_SSID` / `CFG_PASSWD` if the
 Wi-Fi driver has no saved network of its own. Pins and directions are in `main/board.h`, checked
 with `firmware/rover_probe`.
+
+## Link recovery
+
+The agent answers pings even for a client whose session it has lost (agent restarted, session
+dropped), so a ping alone left the board showing "ROS OK" with nothing reaching ROS. `/battery_guard`
+is published reliably and waits up to 100 ms for the agent's acknowledgement, which only comes inside
+a live session; 10 unconfirmed in a row (2 s) and the board sets its session up again (beeps as on any
+connect). No reset, so odometry and the gyro bias carry on. The count is in the status log as
+"session resets". (A time sync every second was tried first: it now and then garbled the clock.)

@@ -49,6 +49,8 @@ static const int ENC_PINS[2][2] = {{PIN_H1A, PIN_H1B}, {PIN_H2A, PIN_H2B}};
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static double s_cmd_v, s_cmd_w;
 static int64_t s_cmd_time;
+static double s_man_v, s_man_w;      // gamepad: wins over /cmd_vel while fresh
+static int64_t s_man_time;
 static drive_state_t s_state;
 static volatile bool s_inhibit;
 
@@ -124,9 +126,10 @@ static void control_task(void *arg) {
         int64_t now = esp_timer_get_time();
         double v, w;
         taskENTER_CRITICAL(&s_lock);
-        bool fresh = !s_inhibit && (now - s_cmd_time) < CMD_TIMEOUT_MS * 1000LL;
-        v = fresh ? s_cmd_v : 0;
-        w = fresh ? s_cmd_w : 0;
+        bool manual = s_man_time && (now - s_man_time) < MANUAL_TIMEOUT_MS * 1000LL;
+        bool fresh = !manual && (now - s_cmd_time) < CMD_TIMEOUT_MS * 1000LL;
+        v = s_inhibit ? 0 : manual ? s_man_v : fresh ? s_cmd_v : 0;
+        w = s_inhibit ? 0 : manual ? s_man_w : fresh ? s_cmd_w : 0;
         taskEXIT_CRITICAL(&s_lock);
 
         s_wheel[0].target = v - w * TRACK_M / 2;
@@ -171,10 +174,37 @@ void drive_start(void) {
     ESP_LOGI(TAG, "%.3f mm per count, track %.1f mm, %d Hz control", M_PER_COUNT * 1000, TRACK_M * 1000, CONTROL_HZ);
 }
 
+// Scale both down together if either wheel would exceed the limit, keeping the curvature.
+static void clamp(double *v, double *w) {
+    double l = fabs(*v - *w * TRACK_M / 2), r = fabs(*v + *w * TRACK_M / 2), m = fmax(l, r);
+    if (m > MAX_WHEEL_SPEED) { *v *= MAX_WHEEL_SPEED / m; *w *= MAX_WHEEL_SPEED / m; }
+}
+
+void drive_manual(double v, double w) {
+    clamp(&v, &w);
+    taskENTER_CRITICAL(&s_lock);
+    s_man_v = v;
+    s_man_w = w;
+    s_man_time = esp_timer_get_time();
+    taskEXIT_CRITICAL(&s_lock);
+}
+
+void drive_manual_end(void) {
+    taskENTER_CRITICAL(&s_lock);
+    s_man_time = 0;
+    s_cmd_time = 0;       // a /cmd_vel from before the override doesn't resume; the next one does
+    taskEXIT_CRITICAL(&s_lock);
+}
+
+bool drive_manual_active(void) {
+    taskENTER_CRITICAL(&s_lock);
+    bool on = s_man_time && (esp_timer_get_time() - s_man_time) < MANUAL_TIMEOUT_MS * 1000LL;
+    taskEXIT_CRITICAL(&s_lock);
+    return on;
+}
+
 void drive_command(double v, double w) {
-    // Scale both down together if either wheel would exceed the limit, keeping the curvature.
-    double l = fabs(v - w * TRACK_M / 2), r = fabs(v + w * TRACK_M / 2), m = fmax(l, r);
-    if (m > MAX_WHEEL_SPEED) { v *= MAX_WHEEL_SPEED / m; w *= MAX_WHEEL_SPEED / m; }
+    clamp(&v, &w);
     taskENTER_CRITICAL(&s_lock);
     s_cmd_v = v;
     s_cmd_w = w;
