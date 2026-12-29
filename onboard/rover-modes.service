@@ -1,0 +1,23 @@
+# /etc/systemd/system/rover-modes.service
+# The gamepad mode menu (onboard/mode_manager.py): START opens it on the round display; it runs
+# the tools (explore, go home, teach home, ...) as children and moves each run's data to courage.
+# Install: sudo install -m 644 rover-modes.service /etc/systemd/system/ && sudo systemctl enable --now rover-modes
+[Unit]
+Description=Rover modes (gamepad menu)
+After=rover-stack.service
+PartOf=rover-stack.service
+
+[Service]
+User=orangepi
+Environment=HOME=/home/orangepi ROS_DOMAIN_ID=77 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST PYTHONUNBUFFERED=1
+WorkingDirectory=/home/orangepi/lidarbot/tools
+Nice=5
+ExecStart=/bin/bash -c 'source /opt/ros/jazzy/setup.bash && exec /usr/bin/python3 -u /home/orangepi/lidarbot/onboard/mode_manager.py'
+# SIGINT lets it stop a running mode (and the wheels) before it exits.
+KillSignal=SIGINT
+TimeoutStopSec=15
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target rover-stack.service

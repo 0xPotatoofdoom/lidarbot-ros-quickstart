@@ -1,0 +1,11 @@
+# What the camera sees at home (rover parked at the dock spot, camera pan 0, tilt -42 = level).
+# A sheet of four ArUco DICT_4X4_50 markers, 80 mm squares, taped to the wall in front of home.
+# Measured 2026-12-23 with approximate intrinsics (fx = fy = 1000, centre 320,240, no distortion):
+# redo after a checkerboard calibration. Camera frame: x right, y down, z forward (m).
+dictionary: DICT_4X4_50
+marker_size_m: 0.080
+camera: {pan: 0, tilt: -42, fx: 1000, fy: 1000, cx: 320, cy: 240}
+seen:                    # bottom row; 10 and 11 above are out of frame at this tilt
+  12: [-0.067, -0.019, 0.597]
+  13: [0.034, -0.019, 0.597]
+home_pose_map: [0.941, -2.514, 0.2379]

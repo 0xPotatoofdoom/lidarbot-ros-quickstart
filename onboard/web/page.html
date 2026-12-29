@@ -1,0 +1,85 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Rover</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Rover"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<style>
+:root{--bg:#14171a;--panel:#1e2328;--line:#323a42;--ink:#f2efe6;--dim:#9aa5ae;--go:#f5b83d;--stop:#e23b32;--ok:#6cc28a;--auto:#be6eff}
+*{box-sizing:border-box;margin:0;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;overflow:hidden;overscroll-behavior:none;background:var(--bg);color:var(--ink);font:500 16px/1.35 -apple-system,system-ui,sans-serif;touch-action:manipulation}
+body{display:grid;grid-template-rows:auto 1fr auto;gap:14px;padding:max(14px,env(safe-area-inset-top)) 16px max(14px,env(safe-area-inset-bottom))}
+header{display:flex;align-items:center;gap:22px;min-width:0}h1{font-size:26px;font-weight:700;letter-spacing:-.02em}
+.st{color:var(--dim);font-size:15px}.st b{color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums}.st.bad b{color:var(--stop)}.st.good b{color:var(--ok)}
+header .sp{flex:1}header .st{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+button{font:600 16px -apple-system,system-ui,sans-serif;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 18px;min-height:48px}
+button:active{background:#2c333a}button.main{background:var(--go);border-color:var(--go);color:#1b1608}button:disabled{opacity:.35}button.on{border-color:var(--go);color:var(--go)}
+main{display:grid;grid-template-columns:230px 1fr 230px;gap:14px;min-height:0}
+.col{display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:10px}
+.pad{width:210px;height:210px;border-radius:50%;background:var(--panel);border:1px solid var(--line);position:relative;touch-action:none}
+.knob{position:absolute;left:50%;top:50%;width:84px;height:84px;margin:-42px;border-radius:50%;background:#46515b;border:2px solid #6a7782;pointer-events:none}.live .knob{background:var(--go);border-color:var(--go)}
+.cap{color:var(--dim);font-size:14px;text-align:center}
+.mid{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;min-width:0;min-height:0}
+#cam,#map{flex:1;min-height:0;max-width:100%;object-fit:contain;border-radius:14px;background:#000}#cam{display:none}.cam #cam{display:block}.cam #map{display:none}
+#mode{font-size:15px;font-weight:700;letter-spacing:.04em;padding:6px 16px;border-radius:20px;background:var(--line)}#mode.auto{background:var(--auto);color:#120a1a}#mode.man{background:var(--go);color:#1b1608}
+#say{font-size:17px;min-height:24px;text-align:center;color:var(--dim)}
+.stats{align-self:stretch;width:100%;display:grid;gap:8px;margin-bottom:auto}.stats .st{display:flex;justify-content:space-between;border-bottom:1px solid var(--line);padding-bottom:6px}
+footer{display:grid;grid-template-columns:1fr 230px;gap:14px}.modes{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.modes button{padding:8px 4px}.modes small{display:block;font-weight:500;font-size:12px;color:var(--dim)}.modes button.run{background:var(--auto);border-color:var(--auto);color:#120a1a}.modes button.run small{color:#120a1a}
+#stop{background:var(--stop);border-color:var(--stop);font-size:34px;font-weight:800;letter-spacing:.04em;border-radius:18px;touch-action:none}
+@media(orientation:portrait){main{grid-template-columns:1fr 1fr}.mid{grid-column:1/3;grid-row:1}footer{grid-template-columns:1fr}#stop{min-height:110px;order:-1}.modes{grid-template-columns:repeat(2,1fr)}header{flex-wrap:wrap;gap:12px}}
+</style></head><body>
+<header><h1>Rover</h1><span class="st" id="link"><b>Connecting</b></span><span class="st" id="pad"><b>No controller</b>, press any button on it</span><span class="sp"></span><button id="view">Map</button><button id="take" class="main">Take control</button></header>
+<main id="main"><div class="col"><div class="stats">
+<div class="st" id="batt">Battery<b>–</b></div><div class="st" id="spd">Speed<b>–</b></div><div class="st" id="front">Clear ahead<b>–</b></div><div class="st" id="board">Base board<b>–</b></div></div>
+<div class="pad" id="L"><div class="knob"></div></div><div class="cap">Drive</div></div>
+<div class="mid"><span id="mode">–</span><canvas id="cam" width="640" height="480"></canvas><img id="map" alt="live map"><div id="say"></div></div>
+<div class="col"><div class="stats"><div class="st" id="pose">Position<b>–</b></div><div class="st" id="pi">Pi<b>–</b></div><div class="st" id="disk">SD card free<b>–</b></div><div class="st" id="lat">Delay<b>–</b></div></div>
+<div class="pad" id="R"><div class="knob"></div></div><div class="cap">Look around</div></div></main>
+<footer><div class="modes" id="modes"></div><button id="stop">STOP</button></footer>
+<script>
+const $=i=>document.getElementById(i),set=(i,t,c='')=>{$(i).querySelector('b').textContent=t;$(i).className='st '+c}
+const MODES=[['EXPLORE','Explore','map the house'],['PATROL','Patrol','sensors + dataset'],['GO HOME','Go home','taught route'],['TEACH HOME','Teach home','drive the route']]
+let ws,S={},rtt=null,touch={L:[0,0],R:[0,0]},padOn={L:false,R:false},was=[],lastMsg=0
+const tx=d=>{if(ws&&ws.readyState===1)ws.send(JSON.stringify(d))}
+function connect(){ws=new WebSocket(`ws${location.protocol==='https:'?'s':''}://${location.host}/ws`)
+ ws.onmessage=e=>{const d=JSON.parse(e.data);lastMsg=performance.now();if('pong'in d){rtt=performance.now()-d.pong;return}S=d;show()}
+ ws.onclose=()=>{S={};rtt=null;show();setTimeout(connect,1000)}}
+const stop=()=>{tx({stop:true});navigator.vibrate&&navigator.vibrate(60)}
+$('stop').addEventListener('pointerdown',e=>{e.preventDefault();stop()})
+$('take').onclick=()=>S.you?tx({release:true}):tx({take:true})
+for(const[k,n,s]of MODES){const b=document.createElement('button');b.innerHTML=`${n}<small>${s}</small>`;b.dataset.k=k;b.onclick=()=>S.running===k?stop():tx({run:k});$('modes').append(b)}
+for(const i of['L','R']){const p=$(i);let id=null,o=[0,0];const mv=e=>{const q=p.getBoundingClientRect().width/2-30;let x=(e.clientX-o[0])/q,y=(e.clientY-o[1])/q;const n=Math.hypot(x,y);if(n>1){x/=n;y/=n}touch[i]=[x,y]}
+ p.addEventListener('pointerdown',e=>{id=e.pointerId;o=[e.clientX,e.clientY];p.setPointerCapture(id);padOn[i]=true;mv(e)});p.addEventListener('pointermove',e=>{if(e.pointerId===id)mv(e)})
+ for(const n of['pointerup','pointercancel','lostpointercapture'])p.addEventListener(n,()=>{id=null;padOn[i]=false;touch[i]=[0,0]})}
+document.addEventListener('gesturestart',e=>e.preventDefault())
+const dz=v=>Math.abs(v)<.1?0:(v-Math.sign(v)*.1)/.9
+// A controller paired with the iPad works too: left stick drives, right stick looks, B/circle stops
+function read(){const g=[...(navigator.getGamepads?navigator.getGamepads():[])].find(x=>x&&x.connected);let L=touch.L,R=touch.R
+ if(g){$('pad').innerHTML='<b>Controller ready</b>';$('pad').className='st good';const b=g.buttons.map(x=>x.pressed);if(b[1]&&!was[1])stop();was=b
+  const a=g.axes.map(dz);if(!L[0]&&!L[1])L=[a[0],a[1]];if(!R[0]&&!R[1])R=[a[2],a[3]]}
+ else{$('pad').innerHTML='<b>No controller</b>, press any button on it';$('pad').className='st';was=[]}
+ return{L,R}}
+setInterval(()=>{const c=read();for(const i of['L','R'])$(i).firstElementChild.style.transform=`translate(${c[i][0]*62}px,${c[i][1]*62}px)`
+ if(S.you&&!document.hidden)tx({t:performance.now(),drive:[-c.L[1],-c.L[0]],look:[c.R[0],c.R[1]]})},50)
+setInterval(()=>tx({ping:performance.now()}),1000)
+setInterval(()=>{if(performance.now()-lastMsg>1500)set('link','No signal','bad')},500)
+document.addEventListener('visibilitychange',()=>{if(document.hidden){touch={L:[0,0],R:[0,0]};padOn={L:false,R:false}}})
+function show(){const ok=ws&&ws.readyState===1
+ set('link',!ok?'No signal':S.up?`Connected${rtt!=null?', '+Math.round(rtt)+' ms':''}`:'Connected, base board silent',!ok||!S.up?'bad':'good')
+ const v=S.volts,gd={2:' LOW',3:' CRITICAL'}[S.guard]||'';set('batt',v?`${v.toFixed(2)} V${gd}`:'–',S.guard>=2?'bad':'')
+ set('spd',S.v!=null?`${Math.abs(S.v).toFixed(2)} m/s`:'–');set('front',S.front!=null?(S.front>=9.9?'open':S.front.toFixed(2)+' m'):'–',S.front<.3?'bad':'')
+ set('board',S.up?'talking':'silent',S.up?'good':'bad');set('pose',S.pose?`${S.pose[0]}, ${S.pose[1]}, ${S.pose[2]}°`:'not on a map')
+ set('pi',S.cpu_c!=null?`${S.cpu_c} °C, load ${S.load}`:'–',S.cpu_c>=75?'bad':'');set('disk',S.disk_mb!=null?(S.disk_mb>=1024?(S.disk_mb/1024).toFixed(1)+' GB':S.disk_mb+' MB'):'–',S.disk_mb<500?'bad':'');set('lat',rtt!=null?Math.round(rtt)+' ms':'–')
+ const m=S.running||S.mode||'IDLE';$('mode').textContent=S.you?'YOU ARE DRIVING':m;$('mode').className=S.you||m==='MANUAL'?'man':S.running?'auto':''
+ $('say').textContent=S.note||(S.you?'Left pad drives, right pad aims the camera':S.running?'Tap the running mode again, or STOP, to end it':'')
+ $('take').textContent=S.you?'Give up control':S.taken?'In use elsewhere':'Take control';$('take').disabled=!S.up||(S.taken&&!S.you);$('take').className=S.you?'':'main'
+ for(const b of $('modes').children){b.classList.toggle('run',S.running===b.dataset.k);b.disabled=!S.up}$('main').classList.toggle('live',!!S.you)}
+// The rover's camera, one frame at a time (FPV), or the live map
+let cw=null,camWant=true;const cv=$('cam'),cx=cv.getContext('2d')
+function camOn(){if(!camWant||document.hidden||cw)return;const w=cw=new WebSocket(`ws${location.protocol==='https:'?'s':''}://${location.host}/cam`);w.binaryType='blob'
+ w.onmessage=async e=>{try{const b=await createImageBitmap(e.data);if(cw===w){if(cv.width!==b.width||cv.height!==b.height){cv.width=b.width;cv.height=b.height}cx.drawImage(b,0,0)}b.close()}catch(_){}if(w.readyState===1)w.send('ok')}
+ w.onclose=()=>{if(cw===w){cw=null;setTimeout(camOn,1500)}}}
+function camOff(){const w=cw;cw=null;if(w)w.close()}
+function view(){document.body.classList.toggle('cam',camWant);$('main').classList.toggle('cam',camWant);$('view').textContent=camWant?'Map':'Camera';camWant?camOn():camOff()}
+$('view').onclick=()=>{camWant=!camWant;view()}
+setInterval(()=>{if(!camWant&&!document.hidden)$('map').src='/map.png?'+Date.now()},2000)
+document.addEventListener('visibilitychange',()=>document.hidden?camOff():camOn())
+connect();view();show()
+</script></body></html>
