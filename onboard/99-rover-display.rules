@@ -1,0 +1,3 @@
+# The display's SPI bus and the GPIO lines (DC, RST) for the rover-display service, without root.
+SUBSYSTEM=="spidev", KERNEL=="spidev1.0", GROUP="spi", MODE="0660"
+SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="gpio", MODE="0660"

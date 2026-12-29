@@ -1,0 +1,4 @@
+# Fixed names for the IR devices: the kernel numbers /dev/lirc* in probe order, which changed
+# when the transmitter was added. /dev/ir-rx: receiver (pin 33), /dev/ir-tx: transmitter (pin 11).
+SUBSYSTEM=="lirc", DRIVERS=="gpio_ir_recv", SYMLINK+="ir-rx"
+SUBSYSTEM=="lirc", DRIVERS=="gpio-ir-tx", SYMLINK+="ir-tx"

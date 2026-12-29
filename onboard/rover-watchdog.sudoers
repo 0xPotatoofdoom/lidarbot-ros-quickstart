@@ -1,0 +1,2 @@
+# Lets rover-watchdog.service (running as orangepi) restart the rover's services, and nothing else.
+orangepi ALL=(root) NOPASSWD: /usr/bin/systemctl restart --no-block rover-stack.service, /usr/bin/systemctl restart --no-block battery-watch.service, /usr/bin/systemctl restart --no-block rover-display.service

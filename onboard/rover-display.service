@@ -1,0 +1,28 @@
+# /etc/systemd/system/rover-display.service
+# The compass on the GC9A01 round display (onboard/display/compass.py), from /imu_cal.
+# Install: sudo install -m 644 99-rover-display.rules /etc/udev/rules.d/ && sudo groupadd -rf spi && sudo groupadd -rf gpio
+#          sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=spidev --subsystem-match=gpio
+#          sudo install -m 644 rover-display.service /etc/systemd/system/ && sudo systemctl enable --now rover-display
+# Heading offset (no magnetometer: zero is where the rover pointed at power-on):
+#          echo COMPASS_OFFSET_DEG=0 | sudo tee /etc/default/rover-display && sudo systemctl restart rover-display
+[Unit]
+Description=Rover display (compass on the GC9A01)
+After=rover-stack.service
+# Restarted and stopped with the stack (a consumer that outlived a board dropout once stayed deaf).
+PartOf=rover-stack.service
+
+[Service]
+# As the ROS user, like battery-watch (DDS between root and user processes didn't connect).
+User=orangepi
+SupplementaryGroups=spi gpio
+Environment=HOME=/home/orangepi ROS_DOMAIN_ID=77 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+EnvironmentFile=-/etc/default/rover-display
+# Below the stack in priority: the micro-ROS agent must win the CPU, not the display.
+Nice=10
+ExecStart=/bin/bash -c 'source /opt/ros/jazzy/setup.bash && exec /usr/bin/python3 -u /home/orangepi/lidarbot/onboard/display/compass.py'
+KillSignal=SIGINT
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target rover-stack.service

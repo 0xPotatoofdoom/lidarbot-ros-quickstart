@@ -52,8 +52,10 @@ def generate_launch_description() -> LaunchDescription:
 
         # The agent binary itself, not `ros2 run` (which didn't pass on SIGINT: an orphaned agent
         # kept the port and the next start failed with "bind error").
+        # nice -10: the firmware drops the session if the agent takes over 0.3 s to answer its ping,
+        # which a normal-priority agent did while Nav2 started (needs LimitNICE in rover-stack.service).
         Node(package="micro_ros_agent", executable="micro_ros_agent", name="micro_ros_agent",
-             condition=transport_is("serial"),
+             condition=transport_is("serial"), prefix="nice -n -10",
              arguments=["serial", "--dev", LaunchConfiguration("agent_dev"), "-b", LaunchConfiguration("agent_baud")]),
         Node(package="micro_ros_agent", executable="micro_ros_agent", name="micro_ros_agent",
              condition=transport_is("serial", equal=False),

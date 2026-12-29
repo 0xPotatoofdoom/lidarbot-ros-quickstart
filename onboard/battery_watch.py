@@ -102,12 +102,24 @@ def rail_should_halt(r: Rail, now: float) -> bool:
 
 
 SILENT_HALT_S = 30.0    # rover board silent this long (switched off, USB 5 V blocked) before halting
+SILENT_ON_USB_HALT_S = 600.0   # silent this long with its USB serial still there: halt anyway
+BOARD_PORT = os.environ.get("BATTERY_WATCH_PORT", "/dev/ttyUSB0")   # the board's CP2102
 
 
-def rover_gone(last_seen: float | None, now: float, stack_running: bool) -> bool:
-    """With the cable's 5 V blocked, switching off powers the board down and its topics stop.
+def rover_gone(last_seen: float | None, now: float, stack_running: bool, port_present: bool = False) -> bool:
+    """With the cable's 5 V blocked, switching off powers the board down: its topics stop and its
+    USB serial (CP2102) disappears. Silence with the port still there is a dropped micro-ROS
+    session instead (the firmware gives up on the agent after 0.3 s without an answer, which
+    happens while Nav2 starts and loads the CPU), and the board reconnects by itself: only halt
+    for that after SILENT_ON_USB_HALT_S, in case the board has hung.
     Only while the stack runs: stopping it (to flash the board) also silences the topics."""
-    return stack_running and last_seen is not None and now - last_seen >= SILENT_HALT_S
+    if not stack_running or last_seen is None:
+        return False
+    return now - last_seen >= (SILENT_ON_USB_HALT_S if port_present else SILENT_HALT_S)
+
+
+def board_port_present() -> bool:
+    return os.path.exists(BOARD_PORT)
 
 
 def stack_running() -> bool:
@@ -196,21 +208,72 @@ def guard_reading(state: int, volts: float, amps: float | None) -> Reading | Non
 
 HALT_LOG = os.environ.get("BATTERY_WATCH_HALT_LOG", os.path.expanduser("~/lidarbot/data/halts.log"))
 
+HEARTBEAT = "/dev/shm/rover-heard/battery-watch"      # rover_watchdog.py checks we still hear (touched <= 1/s)
 
-def record_halt(why: str, dry_run: bool) -> None:
-    """The journal lives in RAM on this image, so a halt's reason would be gone after the reboot."""
+
+def heartbeat(_last=[0.0]) -> None:
+    now = time.monotonic()
+    if now - _last[0] < 1.0:
+        return
+    _last[0] = now
+    try:
+        os.makedirs(os.path.dirname(HEARTBEAT), mode=0o1777, exist_ok=True)
+        with open(HEARTBEAT, "a"):
+            os.utime(HEARTBEAT)
+    except OSError:
+        pass
+
+
+
+SNAPSHOT_S = 90         # seconds of logs saved with each halt
+SNAPSHOT_LINES = 80     # per source, newest kept
+SNAPSHOT_SKIP = ("w1_master_driver", "w1_bus_master")   # a floating one-wire pin floods the kernel log
+
+
+def snapshot() -> list[str]:
+    """The last SNAPSHOT_S seconds of the stack's, the watch's and the kernel's logs, so a halt says
+    whether the board reset, the USB link dropped or the agent stalled. Reading the system journal
+    as the ROS user needs SupplementaryGroups=systemd-journal (battery-watch.service)."""
+    since = f"-{SNAPSHOT_S}s"
+    sources = (
+        ("stack + watch", ["journalctl", "-q", "--no-pager", "-o", "short-precise", "--since", since,
+                           "-u", "rover-stack", "-u", "battery-watch"]),
+        ("kernel", ["journalctl", "-q", "--no-pager", "-o", "short-precise", "--since", since, "-k"]),
+    )
+    out = []
+    for name, cmd in sources:
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+            lines = [ln for ln in r.stdout.splitlines() if not any(k in ln for k in SNAPSHOT_SKIP)]
+            if r.returncode != 0 and not lines:
+                lines = [f"(unreadable: {r.stderr.strip().splitlines()[-1] if r.stderr.strip() else r.returncode})"]
+        except (OSError, subprocess.TimeoutExpired) as e:
+            lines = [f"(failed: {e})"]
+        out.append(f"  -- {name}, last {SNAPSHOT_S} s --")
+        out += [f"  {ln}" for ln in (lines[-SNAPSHOT_LINES:] or ["(nothing)"])]
+    return out
+
+
+def record_halt(why: str, dry_run: bool, context: str = "") -> None:
+    """The journal lives in RAM on this image, so a halt's reason would be gone after the reboot.
+    The halt line stays first and on one line (easy to grep); context and logs follow, indented."""
+    try:
+        detail = ([f"  {context}"] if context else []) + snapshot()
+    except Exception as e:                         # never let the snapshot stop a halt
+        detail = [f"  (snapshot failed: {e})"]
     try:
         with open(HALT_LOG, "a") as f:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')} {why}{' (dry run)' if dry_run else ''}\n")
+            f.write("".join(f"{ln}\n" for ln in detail))
             f.flush()
             os.fsync(f.fileno())
     except OSError as e:
         log(f"could not write {HALT_LOG}: {e.strerror}")
 
 
-def halt(dry_run: bool, why: str = f"battery critical for {HALT_AFTER_S:.0f} s") -> bool:
-    log(f"{why}: halting")
-    record_halt(why, dry_run)
+def halt(dry_run: bool, why: str = f"battery critical for {HALT_AFTER_S:.0f} s", context: str = "") -> bool:
+    log(f"{why}: halting" + (f" ({context})" if context else ""))
+    record_halt(why, dry_run, context)
     if dry_run:
         return False
     # The service runs as the ROS user (DDS between root and user processes didn't connect), with a
@@ -231,9 +294,18 @@ def run_ros(dry_run: bool) -> None:
     node = rclpy.create_node("battery_watch")
     qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)   # the firmware's
     state = {"watch": Watch(), "rail": Rail(), "volts": 0.0, "amps": None, "summary": 0.0, "done": False,
-             "heard": None}
+             "heard": None, "rail_v": None, "rail_t": None,
+             "silent_logged": False}
+
+    def context(now: float) -> str:
+        ago = lambda t: "never" if t is None else f"{now - t:.1f} s ago"
+        rail = "never" if state["rail_v"] is None else f"{state['rail_v']:.2f} V {ago(state['rail_t'])}"
+        amps = "?" if state["amps"] is None else f"{state['amps']:.2f} A"
+        return (f"last /battery_guard {ago(state['heard'])}; last /rail_voltage {rail}; "
+                f"pack {state['volts']:.2f} V {amps} ({state['watch'].state})")
 
     def on_rail(msg: Float32) -> None:
+        state["rail_v"], state["rail_t"] = msg.data, time.monotonic()
         before = state["rail"].off_since is not None
         state["rail"] = rail_step(state["rail"], msg.data, time.monotonic())
         after = state["rail"].off_since is not None
@@ -244,6 +316,10 @@ def run_ros(dry_run: bool) -> None:
         state["volts"], state["amps"] = msg.voltage, -msg.current     # BatteryState: negative out
 
     def on_guard(msg: UInt8) -> None:
+        heartbeat()
+        if state["silent_logged"]:
+            log(f"rover board back after {time.monotonic() - state['heard']:.0f} s silent")
+            state["silent_logged"] = False
         state["heard"] = time.monotonic()
         r = guard_reading(msg.data, state["volts"], state["amps"])
         if r is None:
@@ -258,14 +334,23 @@ def run_ros(dry_run: bool) -> None:
     def check() -> None:
         now = time.monotonic()
         if should_halt(state["watch"], now):
-            state["done"] = halt(dry_run)
+            state["done"] = halt(dry_run, context=context(now))
             state["watch"] = Watch()
         elif rail_should_halt(state["rail"], now):
-            state["done"] = halt(dry_run, f"main switch off for {SWITCH_HALT_S:.0f} s")
+            state["done"] = halt(dry_run, f"main switch off for {SWITCH_HALT_S:.0f} s", context(now))
             state["rail"] = Rail()
-        elif rover_gone(state["heard"], now, stack_running()):
-            state["done"] = halt(dry_run, f"rover board silent for {SILENT_HALT_S:.0f} s")
-            state["heard"] = None
+        elif state["heard"] is not None and now - state["heard"] >= SILENT_HALT_S and stack_running():
+            on_usb = board_port_present()
+            if rover_gone(state["heard"], now, True, on_usb):
+                gone = now - state["heard"]
+                why = (f"rover board silent for {gone:.0f} s, still on USB" if on_usb
+                       else f"rover board silent for {SILENT_HALT_S:.0f} s and off USB")
+                state["done"] = halt(dry_run, why, context(now))
+                state["heard"] = None
+            elif not state["silent_logged"]:
+                log(f"rover board silent for {now - state['heard']:.0f} s but {BOARD_PORT} is still there: "
+                    f"a dropped micro-ROS session, not switched off; waiting (halt after {SILENT_ON_USB_HALT_S:.0f} s)")
+                state["silent_logged"] = True
 
     node.create_subscription(BatteryState, "/power", on_power, qos)
     node.create_subscription(UInt8, "/battery_guard", on_guard, qos)

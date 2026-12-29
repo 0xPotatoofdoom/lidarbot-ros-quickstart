@@ -1,0 +1,23 @@
+# /etc/systemd/system/rover-watchdog.service
+# Restarts the stack when the board stays silent on USB, or a consumer (battery watch, display) that
+# stopped hearing its topic, after logging the evidence to ~/lidarbot/data/watchdog.log
+# (rover_watchdog.py). Installed by install.sh with rover-watchdog.sudoers.
+[Unit]
+Description=Rover watchdog (board link and ROS consumers)
+After=rover-stack.service
+# Restarted and stopped with the stack: a fresh node after every stack restart.
+PartOf=rover-stack.service
+
+[Service]
+User=orangepi
+# Read access to the system journal, for the evidence it logs.
+SupplementaryGroups=systemd-journal
+Environment=HOME=/home/orangepi ROS_DOMAIN_ID=77 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+Nice=5
+ExecStart=/bin/bash -c 'source /opt/ros/jazzy/setup.bash && exec /usr/bin/python3 -u /home/orangepi/lidarbot/onboard/rover_watchdog.py'
+KillSignal=SIGINT
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target rover-stack.service
