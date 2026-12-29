@@ -93,6 +93,10 @@ class Mover(Node):
         self.scan: LaserScan | None = None
         self.create_subscription(Odometry, "/odom", self._odom, 10)
         self.create_subscription(LaserScan, "/scan", self._scan, qos_profile_sensor_data)
+        # Guard and speed; callers may narrow them for a careful pass through a tight gap.
+        self.corridor_half = CORRIDOR_HALF
+        self.stop_dist = STOP_DIST
+        self.linear_speed = LINEAR_SPEED
 
     def _odom(self, msg: Odometry) -> None:
         self.odom = msg
@@ -129,7 +133,7 @@ class Mover(Node):
                 continue
             x, y = r * math.cos(a) + LASER_X, r * math.sin(a)
             along, across = x * ch + y * sh, -x * sh + y * ch
-            if along > 0 and abs(across) < CORRIDOR_HALF:
+            if along > 0 and abs(across) < self.corridor_half:
                 best = min(best, along)
         if arc_total and arc_empty / arc_total > BLIND_FRACTION:
             best = min(best, BLIND_CLEARANCE)
@@ -220,8 +224,8 @@ class Mover(Node):
         lx, ly, yaw0 = line if line is not None else self.pose()
         ux, uy = math.cos(yaw0), math.sin(yaw0)
         direction = math.copysign(1.0, dist)
-        speed = direction * LINEAR_SPEED
-        end = time.monotonic() + abs(dist) / LINEAR_SPEED * TIMEOUT_FACTOR + 1
+        speed = direction * self.linear_speed
+        end = time.monotonic() + abs(dist) / self.linear_speed * TIMEOUT_FACTOR + 1
         while time.monotonic() < end:
             rclpy.spin_once(self, timeout_sec=1.0 / RATE)
             p = self.odom.pose.pose.position
@@ -232,7 +236,7 @@ class Mover(Node):
                 self.stop()
                 return f"moved {done:.3f} m (+ coast), {cross * 1000:+.1f} mm off line"
             c = self.clearance(heading)
-            if c < STOP_DIST:
+            if c < self.stop_dist:
                 self.stop()
                 return f"STOPPED after {done:.2f} m: obstacle {c:.2f} m ahead"
             remaining = abs(dist) - done
