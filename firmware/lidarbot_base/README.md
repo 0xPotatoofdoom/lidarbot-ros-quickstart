@@ -136,6 +136,16 @@ New topics for serial mode: `/battery_guard` (std_msgs/UInt8, the guard's state:
 
 ## Build and flash
 
+The usual route builds on another Linux machine and flashes from the rover's Pi, so nothing
+heavy runs on the robot:
+
+```bash
+./build_on_linus.sh build      # build on BUILD_HOST (default linus; needs ESP-IDF 5.5.1 in ~/esp/esp-idf)
+./build_on_linus.sh            # build, copy to the Pi, stop rover-stack, flash, restart the services
+```
+
+Or build in Docker on the Mac and flash over USB from it:
+
 ```bash
 ./build_and_flash.sh build     # build only (first build compiles micro-ROS: a few minutes)
 ./build_and_flash.sh           # build and flash the app partition over USB (115200, about 50 s)

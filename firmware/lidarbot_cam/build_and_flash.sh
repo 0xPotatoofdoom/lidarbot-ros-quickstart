@@ -5,15 +5,15 @@
 #
 #   ./build_and_flash.sh                 build + flash via PI_HOST
 #   ./build_and_flash.sh build           build only
-#   PI_HOST=matt@192.168.1.181 PI_KEY=~/.ssh/2026 ./build_and_flash.sh
+#   PI_HOST=me@rover.local PI_KEY=~/.ssh/id_rover ./build_and_flash.sh
 #
 # Back up the original firmware first (see docs/06-camera.md) so it can be restored.
 set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="/Applications/Docker.app/Contents/Resources/bin:$PATH"
-PI_HOST="${PI_HOST:-matt@192.168.1.181}"
-PI_KEY="${PI_KEY:-$HOME/.ssh/2026}"
-PI_PY="${PI_PY:-~/spiderbot/.venv/bin/python}"          # a venv with esptool installed
+PI_HOST="${PI_HOST:-matt@192.168.1.215}"
+PI_KEY="${PI_KEY:-$HOME/.ssh/id_ed25519_pi}"
+PI_PY="${PI_PY:-~/fw/venv/bin/python}"          # a venv with esptool installed
 PORT="${PORT:-/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0}"
 SSH=(ssh -i "$PI_KEY" -o IdentitiesOnly=yes -o ServerAliveInterval=30)
 

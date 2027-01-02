@@ -13,6 +13,10 @@ With it you can:
 - drive it with closed-loop moves that stop for obstacles
 - build a 2D map of your home with slam_toolbox, by hand or with a simple explorer
 - save and reload maps
+- move the whole stack onto an Orange Pi on the robot, with replacement firmware for the base
+  board over USB serial
+- pick modes from the gamepad or a phone/tablet page: explore, patrol, manual, go home, and
+  towed-Swiffer sweeps
 
 It also documents the problems we hit along the way (Docker dropping UDP, the
 gamepad receiver silently blocking commands, stale camera frames, and more) so you
@@ -60,7 +64,8 @@ Open Foxglove, connect to `ws://localhost:8765`, and add a 3D panel for `/scan` 
 8. [Recording datasets](docs/08-recording.md)
 9. [Navigating with Nav2](docs/09-navigation.md)
 10. [Onboard computer: Orange Pi Zero 2W](docs/10-onboard-computer.md)
-11. [Troubleshooting and known issues](docs/troubleshooting.md)
+11. [Modes, the control page and the display](docs/11-modes-and-control.md)
+12. [Troubleshooting and known issues](docs/troubleshooting.md)
 
 ## Status
 
