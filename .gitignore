@@ -28,3 +28,7 @@ firmware/*/build/
 firmware/*/managed_components/
 firmware/*/sdkconfig
 firmware/*/sdkconfig.old
+
+# CAD: Yahboom's STEP models and the indexes made from them (their files; see hardware/README.md)
+hardware/cad/yahboom/
+hardware/.venv/

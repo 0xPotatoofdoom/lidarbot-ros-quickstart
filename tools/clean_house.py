@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sweep every reachable floor of the saved map with the towed Swiffer (cad/swiffer_hitch.py).
+"""Sweep every reachable floor of the saved map with the towed Swiffer (hardware/cad/swiffer_hitch.py).
 
     python3 tools/clean_house.py --plan     # relocalize, plan, write ~/lidarbot/data/clean_plan.png
     python3 tools/clean_house.py            # ... and drive it

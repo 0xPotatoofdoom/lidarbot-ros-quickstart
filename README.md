@@ -67,6 +67,8 @@ Open Foxglove, connect to `ws://localhost:8765`, and add a 3D panel for `/scan` 
 11. [Modes, the control page and the display](docs/11-modes-and-control.md)
 12. [Troubleshooting and known issues](docs/troubleshooting.md)
 
+Printed parts (panels, boxes, camera/IR bracket, Swiffer hitch) are in [hardware/](hardware/README.md).
+
 ## Status
 
 Tested on an M3 Pro Mac (macOS 26, Docker Desktop) with the Superior kit

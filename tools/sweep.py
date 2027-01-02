@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sweep a clear rectangle ahead in lanes, towing the Swiffer (cad/swiffer_hitch.py).
+"""Sweep a clear rectangle ahead in lanes, towing the Swiffer (hardware/cad/swiffer_hitch.py).
 
     python3 tools/sweep.py --plan      # measure the free rectangle and print the lanes; doesn't move
     python3 tools/sweep.py             # sweep it
